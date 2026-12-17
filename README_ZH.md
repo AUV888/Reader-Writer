@@ -97,3 +97,7 @@ script/.venv/bin/python script/analyze_csv.py \
 - `writer_activity_timeline.png`
 
 线程编号小于 `100` 的记录按读者处理，大于等于 `100` 的记录按写者处理。
+
+## 实验报告
+
+参见 [OS_Lab_AUV888.pdf](./docs/OS_Lab_AUV888.pdf).

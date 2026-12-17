@@ -98,3 +98,7 @@ The analyzer writes results to `script/output/`:
 - `writer_activity_timeline.png`
 
 Thread IDs below `100` are treated as readers and IDs at or above `100` as writers.
+
+## Lab Report
+
+See [OS_Lab_AUV888.pdf](./docs/OS_Lab_AUV888.pdf).
