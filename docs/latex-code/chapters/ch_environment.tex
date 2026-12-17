@@ -1,0 +1,26 @@
+\chapter{实验环境说明}
+
+课程所有实验在 Windows 11 主机上的 WSL~2 子系统中完成。程序使用 C 语言、
+POSIX 线程与 POSIX 信号量实现。实验环境见\cref{tab:overallenvironment}。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{实验软硬件环境}\label{tab:overallenvironment}
+  \begin{tabular}{p{2.5cm}p{3.7cm}p{8.0cm}}
+    \toprule
+    类别 & 项目 & 配置说明 \\
+    \midrule
+    宿主平台 & 操作系统 & Windows 11\\
+    宿主硬件 & 处理器 & AMD Ryzen 7 8845H\\
+              & 逻辑处理器 & 16 个 \\
+              & 内存 & 32~GB \\
+    实验系统 & Linux 发行版 & Ubuntu 24.04.3 \\
+              & 内核 & Linux 6.18.54.1-microsoft-standard-WSL2，x86\_64 \\
+    工具链   & C 编译器 & GCC 13.3.0 \\
+              & 构建工具 & GNU Make 4.3 \\
+              & C 运行库 & GNU C Library 2.39 \\
+              & 实验语言 & C，POSIX Threads 与 POSIX Semaphores \\
+    \bottomrule
+  \end{tabular}
+\end{table}

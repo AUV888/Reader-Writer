@@ -1,0 +1,409 @@
+\chapter{实验一：进程管理实验}
+
+实验一要求使用同步机制编写一个多任务程序，模拟读者优先和写者优先，并让
+多个任务同时稳定运行 20 分钟以上。围绕这一要求，本实验实现了两种读写
+策略，记录锁等待和各线程的完成情况，再根据运行数据讨论两种策略的偏向，
+以及我对公平性问题的看法。
+
+\section{实验目的}
+
+\begin{enumerate}
+  \item 使用同步机制编写应用程序。
+  \item 模拟多任务下的读者优先和写者优先。
+  \item 使多个任务能够同时稳定运行 20 分钟以上。
+  \item 在报告中提出自己的见解、思路和方法。
+\end{enumerate}
+
+\section{实验环境}
+除课程统一实验环境外，实验一还需要使用 Python 进行数据统计和绘图，具体
+环境见\cref{tab:lab1environment}。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{实验1的额外软件环境}\label{tab:lab1environment}
+  \begin{tabular}{p{2.5cm}p{3.7cm}p{8.0cm}}
+    \toprule
+    类别 & 项目 & 配置说明 \\
+    \midrule
+    数据分析 & Python & Python 3.12.3 \\
+              & 分析库 & pandas、NumPy、Matplotlib \\
+              & 分析方法 & CSV 统计与结果绘图 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+实验程序生成运行日志，并通过 Parser 转换为 CSV 文件。Python 脚本对 CSV
+中的等待时间和各线程操作数进行统计，再绘制不同策略的对比图。主体程序使用
+C 语言、POSIX 线程和信号量实现。
+
+\section{实验原理}
+
+\subsection{读者--写者问题与一致性约束}
+
+多个读者可以同时读取共享数据，但任一时刻至多允许一个写者修改数据；读者
+与写者不能同时进入各自的受保护区域。本实验的共享对象包含
+\verb|value| 与 \verb|checksum| 两个字段。写者同时更新二者，读者在持锁
+期间先读取这一对字段，再根据
+\begin{equation}
+  \mathrm{checksum} = \mathrm{value} \oplus \mathrm{0xDEADBEEF}
+  \label{eq:checksum}
+\end{equation}
+判断读到的数据是否自洽。只要读写锁协议正确，就不会有“新值配旧校验和”或“旧值配新校验和”的状态。
+
+本实验从两个方面检查正确性：所有线程都能正常结束，并且并发过程中
+checksum 始终保持正确。checksum 检查能够直接验证读写互斥是否真正覆盖了
+共享数据的更新与读取。
+
+\subsection{读者优先策略}
+
+读者优先使用共享信号量 \verb|mut|、写者信号量 \verb|wrt| 和读者计数
+\verb|read_count|。第一个进入的读者取得 \verb|wrt|，最后一个离开的读者
+释放 \verb|wrt|；其余读者只在 \verb|mut| 下修改计数后即可并行读取。其
+核心步骤如代码~\ref{lst:reader-first} 所示。
+\begin{lstlisting}[language=C,caption={读者优先策略的核心信号量操作伪代码},
+  label={lst:reader-first}]
+Reader:
+    wait(mut);
+    read_count++;
+    if (read_count == 1)
+        wait(wrt);
+    signal(mut);
+    /* read shared data */
+    wait(mut);
+    read_count--;
+    if (read_count == 0)
+        signal(wrt);
+    signal(mut);
+
+Writer:
+    wait(wrt);
+    /* update shared data */
+    signal(wrt);
+\end{lstlisting}
+
+该策略允许新读者在前一批读者尚未全部退出时继续加入。如果读者到达率足够
+高，\verb|read_count| 可能长期不归零，等待中的写者就无法取得 \verb|wrt|。
+这就是读者优先可能造成写者饥饿的根本原因。
+
+\subsection{写者优先策略}
+
+写者优先在读者优先的基础上增加 \verb|reader_gate|、
+\verb|writer_mutex| 和 \verb|writer_count|。当第一个写者开始等待时，它
+关闭 \verb|reader_gate|，阻止新的读者进入；等最后一个等待写者离开后，再
+重新打开该门。已经进入的读者仍可完成当前读操作，但新读者必须等待。其
+核心步骤如代码~\ref{lst:writer-first} 所示。
+
+\begin{lstlisting}[language=C,caption={写者优先策略的核心信号量操作伪代码},
+  label={lst:writer-first}]
+Reader:
+    wait(reader_gate);
+    wait(mut);
+    read_count++;
+    if (read_count == 1)
+        wait(wrt);
+    signal(mut);
+    signal(reader_gate);
+    /* read shared data */
+    wait(mut);
+    read_count--;
+    if (read_count == 0)
+        signal(wrt);
+    signal(mut);
+
+Writer:
+    wait(writer_mutex);
+    writer_count++;
+    if (writer_count == 1)
+        wait(reader_gate);
+    signal(writer_mutex);
+    wait(wrt);
+    /* update shared data */
+    signal(wrt);
+    wait(writer_mutex);
+    writer_count--;
+    if (writer_count == 0)
+        signal(reader_gate);
+    signal(writer_mutex);
+\end{lstlisting}
+
+该策略使写者批次不会被后续新读者无限延后，但持续到达的写者也会让读者
+长期停留在 \verb|reader_gate| 之外。因此，读者优先与写者优先都把某一角色
+的优先权直接写入了准入协议，二者的偏向并不是异常，而是设计目标本身。
+
+\subsection{评价指标}
+
+程序在请求锁之前记录一次时间，在取得完整读权限或写权限后再记录一次，
+两者之差定义为锁获取等待时间。该指标不包含随机到达间隔，也不包含进入
+临界区后的业务时间。同时，本实验统计平均等待、95 分位等待（P95）和最大等待：
+平均值描述一般水平，P95 反映尾部延迟，最大值用于发现少数极端等待。
+
+为消除线程数量对总操作数的影响，本实验使用每线程平均完成操作数进行归一化，
+即
+\begin{equation}
+  \bar O_r = \frac{N_r}{T_r}, \qquad
+  \bar O_w = \frac{N_w}{T_w},
+  \label{eq:normalized-operations}
+\end{equation}
+其中 $N_r$、$N_w$ 分别为读、写操作总数，$T_r$、$T_w$ 分别为读、写线程数。
+
+\section{程序设计与实现}
+
+\subsection{程序结构}
+
+程序由主线程和若干读者、写者工作线程组成。主线程根据命令行参数设置线程
+数量和优先策略，创建工作线程；各工作线程不断执行“等待请求、申请访问权限、
+读写共享数据、释放访问权限、记录结果”的过程。运行结束后，主线程回收所有
+线程并输出读写次数、平均等待、最大等待和校验错误数等统计结果。
+
+两种策略使用的信号量和共享变量如\cref{tab:sync-objects} 所示。这些变量
+共同控制读者计数、写者互斥和读者优先级。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{读者--写者同步中使用的主要变量}\label{tab:sync-objects}
+  \begin{tabular}{p{4.2cm}p{10.0cm}}
+    \toprule
+    变量 & 作用 \\
+    \midrule
+    \texttt{mut} & 保护读者计数 \texttt{read\_count} \\
+    \texttt{wrt} & 实现写者互斥，并阻止读者与写者同时访问共享数据 \\
+    \texttt{read\_count} & 记录当前正在读取的读者数量 \\
+    \texttt{reader\_gate} & 写者优先时阻止新读者进入 \\
+    \texttt{writer\_mutex} & 保护写者数量 \texttt{writer\_count} \\
+    \texttt{writer\_count} & 记录正在等待的写者数量，用于控制
+    \texttt{reader\_gate} \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{负载模型}
+
+高竞争负载的参数为：每个线程的请求到达间隔服从 $[0,20)$~ms 的离散均匀
+分布，读、写业务时间均服从 $[0,5)$~ms 的离散均匀分布。实验使用固定的
+随机种子生成请求，使不同策略在相近的负载条件下进行比较。
+
+\subsection{结果记录}
+
+程序记录每次操作的锁等待时间，并统计读、写操作总数和 checksum 错误数。
+运行日志经过解析后转换为 CSV，Python 脚本据此计算平均等待、P95 等待、
+最大等待和每线程平均操作数，并绘制两种策略的对比图。
+
+\section{实验内容与步骤}
+
+\subsection{构建与运行}
+
+进入实验目录，执行 \verb|make| 生成 \verb|bin/RW| 和
+\verb|bin/Parser|。四组高竞争实验分别使用两种策略和两种线程配比：
+读者/写者 $5:5$ 与 $7:3$，以及写者优先下的 $5:5$ 与 $3:7$。每组运行
+约 120~s 后正常结束。代表性命令如下：
+
+\begin{lstlisting}[language=bash,caption={构建与运行命令},
+  label={lst:commands}]
+make
+./bin/RW --reader 5 --writer 5 --fr
+./bin/RW --reader 7 --writer 3 --fr
+./bin/RW --reader 5 --writer 5 --fw
+./bin/RW --reader 3 --writer 7 --fw
+\end{lstlisting}
+
+\subsection{实验分组}
+
+\begin{enumerate}
+  \item 低竞争实验：四组配置分别运行约 22--23~min，用于观察低竞争条件下
+        两种策略的运行情况。
+  \item 高竞争实验：请求到达间隔为 $[0,20)$~ms，读写业务时间均为
+        $[0,5)$~ms。四组配置分别运行约 120~s，用于比较两种策略的偏向。
+  \item 长时稳定性实验：四组配置分别持续运行约 89.5~min，验证程序能够
+        稳定运行 20 分钟以上。
+\end{enumerate}
+
+\section{实验结果}
+
+\subsection{低竞争实验结果}
+
+低竞争实验的四组数据均持续约 22--23~min，平均锁等待约为
+0.007--0.029~ms，每线程操作数基本相同，checksum 错误均为 0，结果见
+\cref{tab:low}。在低竞争条件下，两种策略都能保持稳定运行，优先规则的
+差别不明显。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{低竞争实验的归一化结果}\label{tab:low}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    配置 & 时长/s & 读/写总数 & 读线程均值 & 写线程均值
+      & 读/写平均等待/ms \\
+    \midrule
+    \texttt{rf\_5r\_5w} & 1376.38 & 2783 / 2814 & 556.60
+      & 562.80 & 0.0143 / 0.0208 \\
+    \texttt{rf\_7r\_3w} & 1381.10 & 4035 / 1703 & 576.43
+      & 567.67 & 0.0107 / 0.0069 \\
+    \texttt{wf\_5r\_5w} & 1338.13 & 2785 / 2818 & 557.00
+      & 563.60 & 0.0182 / 0.0205 \\
+    \texttt{wf\_3r\_7w} & 1334.59 & 1608 / 3905 & 536.00
+      & 557.86 & 0.0292 / 0.0291 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\subsection{高竞争主实验的总量结果}
+
+高竞争实验共运行四组，每组约 120~s，checksum 错误均为 0。\cref{tab:high}
+给出总操作数和每线程操作数。\texttt{rf\_7r\_3w} 的读操作占总操作数的
+76.82\%，高于 7/10 的线程占比；\texttt{wf\_3r\_7w} 的写操作占 92.98\%，
+远高于 7/10 的线程占比，说明线程配比与优先策略的作用叠加。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{高竞争主实验的完成量（约 120~s）}\label{tab:high}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    配置 & 读总数 & 写总数 & 读线程数 & 写线程数
+      & 每读线程 & 每写线程 \\
+    \midrule
+    \texttt{rf\_5r\_5w} & 37497 & 27838 & 5 & 5
+      & 7499.40 & 5567.60 \\
+    \texttt{rf\_7r\_3w} & 60633 & 18298 & 7 & 3
+      & 8661.86 & 6099.33 \\
+    \texttt{wf\_5r\_5w} & 20764 & 36299 & 5 & 5
+      & 4152.80 & 7259.80 \\
+    \texttt{wf\_3r\_7w} & 3255 & 43295 & 3 & 7
+      & 1085.00 & 6185.00 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+在相同的 $5:5$ 线程配比下，读者优先让每读线程完成 7499.40 次操作，
+每写线程完成 5567.60 次，后者低约 25.8\%；写者优先则让每写线程完成
+7259.80 次，每读线程仅完成 4152.80 次，后者低约 42.8\%。
+
+\subsection{锁等待与尾延迟}
+
+\cref{tab:wait} 显示，两种策略的等待优势方向同样相反。读者优先下，
+$5:5$ 场景的写者平均等待为 9.19~ms，而读者为 3.71~ms；写者优先下，
+读者平均等待为 16.61~ms，写者为 4.18~ms。线程数向优先角色倾斜后，
+差异进一步扩大：写者优先的 $3:7$ 场景中，读者平均等待升至 98.25~ms，
+P95 为 305.36~ms，最大值为 823.86~ms。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{高竞争实验中的锁获取等待（ms）}\label{tab:wait}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    配置 & 读均值 & 读 P95 & 读最大 & 写均值 & 写 P95 & 写最大 \\
+    \midrule
+    \texttt{rf\_5r\_5w} & 3.71 & 11.73 & 26.36
+      & 9.19 & 17.65 & 53.46 \\
+    \texttt{rf\_7r\_3w} & 1.55 & 7.01 & 20.84
+      & 7.30 & 17.45 & 45.03 \\
+    \texttt{wf\_5r\_5w} & 16.61 & 49.63 & 187.83
+      & 4.18 & 9.43 & 22.53 \\
+    \texttt{wf\_3r\_7w} & 98.25 & 305.36 & 823.86
+      & 7.08 & 14.07 & 41.62 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figs/operations_per_thread.png}
+  \caption{不同策略下每线程平均完成操作数}\label{fig:operations}
+\end{figure}
+
+\cref{fig:operations} 显示优先角色具有更高的单线程完成量。在 $5:5$ 的
+均衡配比下，两种策略已经表现出相反方向；在 $7:3$ 与 $3:7$ 配比下，
+优先角色的线程数优势与准入优势叠加，偏向更加明显。
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\textwidth]{figs/writer_wait_by_strategy.png}
+  \caption{写者锁获取等待的平均值、P95 与最大值}\label{fig:writer-wait}
+\end{figure}
+
+\cref{fig:writer-wait} 显示读者优先下写者的平均等待、P95 和最大等待均
+高于写者优先。写者优先下写者等待明显降低，而读者等待相应升高，两种策略
+分别体现了对写者和读者的偏向。
+
+\subsection{长时稳定性}
+
+四组长时实验分别运行约 89.5~min，均正常结束并输出完整统计结果，
+checksum 错误均为 0，结果见\cref{tab:long}。四组实验的读写操作持续完成，
+表明程序能够同时稳定运行多个任务 20 分钟以上。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{约 89.5~min 长时运行结果}\label{tab:long}
+  \begin{tabular}{lrrrrrr}
+    \toprule
+    配置 & 时长/s & 读总数 & 写总数
+      & 读最大等待/ms & 写最大等待/ms & 错误 \\
+    \midrule
+    \texttt{rf\_5r\_5w} & 5372.535 & 1663896 & 1251441
+      & 56.414 & 71.738 & 0 \\
+    \texttt{rf\_7r\_3w} & 5374.073 & 2704860 & 820156
+      & 30.033 & 70.318 & 0 \\
+    \texttt{wf\_5r\_5w} & 5369.791 & 923856 & 1626584
+      & 201.674 & 37.344 & 0 \\
+    \texttt{wf\_3r\_7w} & 5368.261 & 147752 & 1933865
+      & 1036.212 & 61.645 & 0 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+\section{结果分析与讨论}
+
+\subsection{偏向性在均衡竞争下已经存在}
+
+实验表明，读者优先和写者优先在均衡竞争下已经表现出明显偏向。在
+$5:5$ 的线程配比下，读者优先使读者具有更高的单线程完成量和更低的平均
+等待；写者优先则使写者获得更高完成量，同时提高读者的等待时间。
+
+造成这种现象的原因是两种策略从准入阶段就规定了哪一类请求可以优先进入：持续到达的优先
+角色会连续获得访问机会，非优先角色的请求则不断排在后面。因此，即使两类
+线程数量相同，策略本身仍然会产生偏向。
+
+\subsection{不均衡配比会放大偏向}
+
+当线程数向优先角色倾斜时，偏向会叠加。读者优先的 $7:3$ 配置中，每读
+线程完成 8661.86 次、每写线程完成 6099.33 次；写者优先的 $3:7$ 配置中，
+每写线程完成 6185.00 次、每读线程仅完成 1085.00 次，后者约为前者的
+1/5.70。与此同时，$3:7$ 写者优先配置的读者平均等待达到 98.25~ms，
+最大等待达到 823.86~ms。
+
+这说明“线程数占比”和“调度优先权”是两种不同的偏向来源：前者改变请求
+供给量，后者改变请求获得锁的机会。二者同向时会放大不公平；二者反向时
+只能部分抵消。每线程平均完成量消除了线程数量不同的影响，能够更清楚地
+反映两种策略对各类线程的实际偏向。
+
+\subsection{更公平机制的思考}
+
+实验结果表明，读者优先和写者优先都以某一类任务为优先对象，因此单独使用
+任何一种都会产生角色偏向。进一步改进时，可以在预留的模式 3 中采用相位
+公平：维护当前处于读相位还是写相位，并分别记录等待中的读者和写者数量。
+
+当一批读者全部退出时，如果有写者在等待，就把下一轮访问权交给写者；当
+写者结束后，如果有读者等待，再交给下一批读者。只有读写两类同时等待时，
+才在读相位和写相位之间交替。该机制保留了多个读者同时读取的能力，只在
+原同步流程中增加阶段判断，使两类任务都能持续获得执行机会。
+
+然而，本工程的现有状况不是非常支持进行如此的改造，因为这会大大增加工作量。
+因此本工程的主要目的和价值在于用实验数据证实读写偏向的确会造成不公平，并且对公平的含义进行了思考。
+
+\section{总结}
+
+在本实验中，我特意采用自定义日志格式配合二进制读写而非printf/fprintf来记录，就是为了在两个线程高度竞争的状态下不因为慢速I/O影响实验结果。
+通过记录二进制日志并进行事后数据分析，我们可以更清晰地看出调度的偏向性。
+
+我使用 POSIX 线程和信号量实现了读者优先与写者优先两种读写同步策略，
+并通过低竞争、高竞争和约 89.5 分钟长时运行进行了验证。所有实验的
+checksum 错误均为 0，长时实验均正常结束，程序满足多任务稳定运行 20 分钟
+以上的要求。高竞争结果显示，两种策略在均衡配比下已分别偏向读或写，线程
+配比向优先角色倾斜后偏向进一步增强。
+
+通过比较平均等待、P95、最大等待和每线程完成量，可以清楚地看到两种策略的取舍。若需要兼顾读写双方，可以在后续采用读写交替的公平机制。

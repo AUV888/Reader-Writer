@@ -1,0 +1,38 @@
+\documentclass[xits]{BUPTthesis}
+\usepackage{cjkfakebold}
+\usepackage{listings}
+\usepackage{xcolor}
+
+\input{metadata}
+
+\renewcommand{\lstlistingname}{代码}
+\lstset{
+  basicstyle=\ttfamily\zihao{-5},
+  keywordstyle=\color{blue!60!black}\bfseries,
+  commentstyle=\color{gray!70!black},
+  stringstyle=\color{teal!70!black},
+  numbers=left,
+  numberstyle=\tiny\color{gray},
+  numbersep=8pt,
+  frame=single,
+  breaklines=true,
+  keepspaces=true,
+  tabsize=2,
+}
+
+\begin{document}
+
+\maketitle
+
+\frontmatter
+\tableofcontents
+% \listoffigures
+% \listoftables
+
+\mainmatter
+\include{chapters/ch_environment}
+\include{chapters/ch_experiment1}
+\include{chapters/ch_experiment2}
+\backmatter
+
+\end{document}

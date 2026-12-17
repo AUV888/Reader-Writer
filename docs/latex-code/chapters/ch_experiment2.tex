@@ -1,0 +1,314 @@
+\chapter{实验二：逻辑地址和物理地址转换实验}
+
+实验二要求创建两个进程，使用 Peterson 算法实现临界区互斥，并给出共享变量
+\verb|turn| 的逻辑地址与物理地址，验证物理地址计算正确。本实验使用共享
+匿名内存保存 Peterson 状态和临界区数据，通过 GDB 取得运行中三个进程的
+地址空间信息，再读取 Linux 的 \verb|/proc/<pid>/pagemap| 完成从逻辑地址
+到物理地址的换算。实验结果均以本次运行生成的日志为准。
+
+\section{实验目的}
+
+\begin{enumerate}
+  \item 创建两个进程并实现 Peterson 临界区互斥算法。
+  \item 掌握进程间共享匿名内存和原子访问的基本方法。
+  \item 给出共享变量 \verb|turn| 的逻辑地址和物理地址。
+  \item 通过页表信息验证物理地址换算结果及进程间共享关系。
+  \item 在报告中提出自己的见解、思路和方法。
+\end{enumerate}
+
+\section{实验原理}
+
+\subsection{Peterson 算法}
+
+Peterson 算法面向两个参与者，每个参与者维护一个“是否希望进入临界区”的
+标志，并用共享变量 \verb|turn| 解决双方同时声明进入意愿时的冲突。设两个
+进程分别为 $P_0$ 和 $P_1$，其核心流程如代码~\ref{lst:peterson} 所示。
+
+\begin{lstlisting}[language=C,caption={Peterson 算法核心流程},
+  label={lst:peterson}]
+flag[i] = 1;
+turn = j;
+while (flag[j] == 1 && turn == j)
+    ;                       /* busy waiting */
+/* critical section */
+flag[i] = 0;
+\end{lstlisting}
+
+其中 $j=1-i$。当两个进程同时把各自的 \verb|flag| 置为 1 时，
+\verb|turn| 的最终取值只能为 0 或 1，因此至少有一个进程会在循环条件中
+退出并进入临界区，不会出现双方同时通过判断的结果。当一个进程完成临界区
+并清除自己的标志后，另一个进程即可继续执行；由于重新竞争的进程会再次把
+\verb|turn| 指向对方，等待者也不会被无限推迟。算法满足互斥、前进和有限
+等待三个要求。
+
+在本实验的实现中，\verb|flag| 与 \verb|turn| 都声明为 \verb|_Atomic|
+类型，并统一使用顺序一致性内存序。这里的原子性保证单个共享变量不会被
+编译成可能撕裂的访问，也约束了编译器和处理器重排；临界区整体的互斥仍由
+Peterson 协议保证。两个进程通过忙等待反复读取共享变量，因而适合用来
+观察同一块物理内存如何映射到不同进程的地址空间中。
+
+\subsection{共享内存与临界区一致性}
+
+普通 \verb|fork| 后的私有内存采用写时复制机制：某个进程首次修改页面时，
+内核会为其建立私有物理页，结果无法用于进程间通信。因此本实验必须在
+\verb|fork| 前同时使用 \verb|MAP_SHARED| 与 \verb|MAP_ANONYMOUS|
+建立匿名共享映射，使父子进程中相同的虚拟地址落到同一个物理页帧。
+
+临界区保存一对具有固定关系的值：
+\begin{equation}
+  \mathrm{checksum} = \mathrm{data} \oplus \mathrm{0x6767DEADBEEF6767}.
+  \label{eq:peterson-checksum}
+\end{equation}
+持锁进程先写入 \verb|data|，再写入相应的 \verb|checksum|，随后读回二者
+并检查异或结果。如果 Peterson 协议失效，两个进程的写入可能交错，读回
+的一对值便不再满足式~\eqref{eq:peterson-checksum}，程序会输出
+\verb|MISMATCH|。这一检查为互斥效果提供了一个直接的可观测指标。
+
+\subsection{逻辑地址、物理地址与页表}
+
+程序访问 \verb|&shared->turn| 时得到的是当前进程中的逻辑地址，也可以称为
+虚拟地址。逻辑地址由页基址和页内偏移组成：
+\begin{equation}
+  A_{\mathrm{logical}} = V \times P + d,
+  \label{eq:logical-address}
+\end{equation}
+其中 $V$ 为虚拟页号，$P$ 为页大小，$d$ 为页内偏移。物理地址则由页帧号
+（Page Frame Number，PFN）计算：
+\begin{equation}
+  A_{\mathrm{physical}} = \mathrm{PFN} \times P + d.
+  \label{eq:physical-address}
+\end{equation}
+
+Linux 为每个进程提供 \verb|/proc/<pid>/pagemap|。该文件以虚拟页号作为
+索引，每项占 8 字节，在pagemap文件中，我们需要找到的条目位于
+\begin{equation}
+  \mathrm{offset}_{\mathrm{pagemap}} = V \times 8.
+  \label{eq:pagemap-offset}
+\end{equation}
+64 位页表项中，最低 55 位给出 PFN，最高三位分别表示页是否驻留、是否被
+换出以及是否为文件页或共享匿名页。本实验通过该页表项取得 PFN，再结合
+原逻辑地址的页内偏移计算物理地址。
+
+\section{程序设计与实现}
+
+\subsection{共享状态与进程结构}
+
+\verb|SharedState| 结构体包含两个 \verb|flag|、一个 \verb|turn| 和一个
+\verb|CriticalData|。按 8 字节对齐后，各成员的相对偏移如
+\cref{tab:shared-layout} 所示。由于两个 \verb|flag| 共占 16 字节，
+\verb|turn| 恰好位于映射起始地址之后 \verb|0x10| 处。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{共享状态的主要成员与作用}\label{tab:shared-layout}
+  \begin{tabular}{p{3.7cm}p{2.3cm}p{8.2cm}}
+    \toprule
+    成员 & 相对偏移 & 作用 \\
+    \midrule
+    \verb|flag[0]| & \verb|0x00| & $P_0$ 是否准备进入临界区 \\
+    \verb|flag[1]| & \verb|0x08| & $P_1$ 是否准备进入临界区 \\
+    \verb|turn|    & \verb|0x10| & 发生冲突时决定让哪个进程先进入 \\
+    \verb|critical.data| & \verb|0x18| & 临界区写入的随机数据 \\
+    \verb|critical.checksum| & \verb|0x20| & 与 \verb|data| 对应的校验值 \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+主进程在 \verb|fork| 之前完成共享映射和初始化。随后第一次 \verb|fork|
+创建 $P_0$，第二次 \verb|fork| 创建 $P_1$，两个子进程分别以进程编号
+0 和 1 进入 \verb|process_loop|。主进程最后调用 \verb|waitpid| 等待
+两个子进程。
+
+每个子进程循环执行 Peterson 协议：置位自己的 \verb|flag|，把
+\verb|turn| 指向对方，在双方竞争时等待；取得临界区后，以 xorshift
+序列生成新数据，写入 \verb|data| 与对应的 \verb|checksum|，再读回并
+校验；退出临界区后清除自己的标志并打印结果。由于工作循环没有固定终止
+条件，地址测量必须在三个进程仍然存活时完成。
+
+\subsection{地址测量设计}
+
+\verb|peterson.c| 定义并访问共享变量，\verb|measure.gdb| 中的 Python
+脚本负责在运行现场读取地址。脚本先令 GDB 跟随父进程并允许两个子进程
+分离，在第二次 \verb|fork| 之后、父进程执行 \verb|waitpid| 之前的
+第 118 行设置断点。此时父子三个进程都持有同一共享映射，且
+\verb|first_child| 与 \verb|second_child| 两个局部变量仍然有效。
+
+断点触发后，脚本执行以下步骤：
+\begin{enumerate}
+  \item 用 \verb|&shared->turn| 取得 \verb|turn| 的逻辑地址，并从父进程
+        读取两个子进程的 PID。
+  \item 在父进程、\verb|process_1|、\verb|process_2| 的
+        \verb|/proc/<pid>/maps| 中查找包含该地址的映射。
+  \item 根据页大小拆分逻辑页和页内偏移，计算 \verb|pagemap| 项的文件
+        偏移。
+  \item 分别用 \verb|os.pread| 读取三个进程的 8 字节页表项，解码状态位
+        和 PFN，并计算各自的物理地址。
+  \item 比较三个 PFN，输出 \verb|all_present| 与
+        \verb|same_physical_page| 两个验证结果。
+\end{enumerate}
+
+子进程会持续打印结果，因此脚本把被调试程序的终端重定向到
+\verb|/dev/null|。现代 Linux 对非特权进程隐藏 \verb|pagemap| 中的 PFN，
+本次测量通过特权方式运行 GDB，才读到了完整 PFN。测量结束后脚本向两个
+子进程发送 \verb|SIGTERM|，再由 GDB 结束父进程，避免留下无限循环的后台
+进程。
+
+\section{实验内容与步骤}
+
+\subsection{构建与运行}
+
+为保留符号和局部变量类型，地址测量使用带调试信息的临时可执行文件：
+
+\begin{lstlisting}[language=bash,caption={生成带调试信息的测试程序},
+  label={lst:build-debug}]
+gcc -g peterson.c -o peterson
+\end{lstlisting}
+
+随后以批处理方式运行 GDB 测量脚本，并将标准输出和错误输出同时保存为
+日志：
+
+\begin{lstlisting}[language=bash,caption={执行地址测量并保存日志},
+  label={lst:run-measure}]
+sudo gdb -q -batch -x measure.gdb ./peterson 2>&1 | tee measure.log
+\end{lstlisting}
+
+\subsection{实验步骤}
+
+\begin{enumerate}
+  \item 编译带调试信息的 \verb|peterson-gdb|，确认共享结构、两个子进程
+        及 \verb|waitpid| 前的断点位置。
+  \item 运行 GDB 测量脚本，使程序在两次 \verb|fork| 之后暂停。
+  \item 从日志读取父进程与两个子进程的 PID、\verb|turn| 逻辑地址、
+        内存映射和原始 \verb|pagemap| 项。
+  \item 按页大小、页内偏移和 55 位 PFN 掩码手工复算物理地址，并与脚本
+        输出核对。
+  \item 检查三个进程的映射属性、页表项和 PFN 是否一致，判断三者是否访问
+        同一物理页。
+\end{enumerate}
+
+\section{实验结果}
+
+\subsection{地址测量原始结果}
+
+本次运行中，GDB 在第 118 行捕获父进程，两个子进程分别为 PID 7432 和
+7433，父进程 PID 为 7429。三个进程取得的 \verb|turn| 逻辑地址均为
+\verb|0x00007ffff7fba010|，且三份页表项完全相同，均为
+\verb|0xa08000000017cb3e|。汇总结果见\cref{tab:peterson-address}。
+
+\begin{table}[htbp]
+  \centering
+  \small
+  \caption{Peterson 实验中三个进程的地址测量结果}
+  \label{tab:peterson-address}
+  \begin{tabular}{lrrll}
+    \toprule
+    进程 & PID & PFN & \verb|turn| 逻辑地址 & \verb|turn| 物理地址 \\
+    \midrule
+    父进程     & 7429 & 1559358 & \verb|0x00007ffff7fba010|
+               & \verb|0x000000017cb3e010| \\
+    \verb|process_1| & 7432 & 1559358
+               & \verb|0x00007ffff7fba010|
+               & \verb|0x000000017cb3e010| \\
+    \verb|process_2| & 7433 & 1559358
+               & \verb|0x00007ffff7fba010|
+               & \verb|0x000000017cb3e010| \\
+    \bottomrule
+  \end{tabular}
+\end{table}
+
+三个进程中对 \verb|turn| 所在区域的映射也完全相同：
+
+\begin{lstlisting}[caption={三个进程共同的内存映射},
+  label={lst:common-mapping}]
+7ffff7fba000-7ffff7fbb000 rw-s 00000000 00:01 6160 /dev/zero (deleted)
+\end{lstlisting}
+
+其中 \verb|rw-s| 的 \verb|s| 明确表示该页为共享映射。映射从
+\verb|7ffff7fba000| 开始，而 \verb|turn| 的地址为
+\verb|7ffff7fba010|，页内偏移为 \verb|0x10|，与
+\cref{tab:shared-layout} 中两个 \verb|flag| 之后的布局一致。
+
+\subsection{物理地址换算}
+
+本次环境的页大小为 4096 字节，即 \verb|0x1000|。将逻辑地址拆分为：
+\begin{align}
+  \text{逻辑页基址} &= \mathtt{0x00007ffff7fba010} \mathbin{\&}
+    \neg\mathtt{0xfff} = \mathtt{0x00007ffff7fba000}, \\
+  \text{页内偏移} &= \mathtt{0x00007ffff7fba010} \mathbin{\&}
+    \mathtt{0xfff} = \mathtt{0x010}.
+\end{align}
+对应的虚拟页号为 \verb|0x7ffff7fba|，即十进制 34359705530，
+\verb|pagemap| 项的文件偏移为
+$34359705530 \times 8 = 274877644240$，即 \verb|0x3ffffbfdd0|。
+
+原始页表项为 \verb|0xa08000000017cb3e|。其最高三位为二进制
+\verb|101|，因此 \verb|present=1|、\verb|swapped=0|、
+\verb|file_or_shared_anon=1|。保留最低 55 位得到
+\begin{equation}
+  \mathrm{PFN}
+  = \mathtt{0xa08000000017cb3e} \mathbin{\&}
+    \mathtt{0x7fffffffffffff}
+  = \mathtt{0x17cb3e}
+  = 1559358.
+  \label{eq:actual-pfn}
+\end{equation}
+由式~\eqref{eq:physical-address} 计算物理地址：
+\begin{align}
+  \text{物理页基址} &= 1559358 \times 4096
+    = \mathtt{0x000000017cb3e000}, \\
+  \text{物理地址} &= \mathtt{0x000000017cb3e000} + \mathtt{0x10}
+    = \mathtt{0x000000017cb3e010}.
+\end{align}
+
+脚本运行过程中，三个进程的逻辑地址、原始页表项、PFN 和最终物理地址均一致。
+
+\section{结果分析与讨论}
+
+\subsection{物理地址相同的原因}
+
+父子进程在 \verb|fork| 后保留了相同的虚拟地址布局，所以三个进程看到\verb|&shared->turn| 都是 \verb|0x00007ffff7fba010|。
+但逻辑地址相同并不能证明物理内存共享，因为不同进程完全可以在相同虚拟地址映射不同物理页。
+通过读取三个进程的 \verb|pagemap|，得到相同 PFN\verb|0x17cb3e| 和相同页内偏移 \verb|0x10|，才能证明他们访问的确实是同一个turn。
+
+简单总结就是：
+\begin{enumerate}
+  \item \verb|maps| 中的 \verb|rw-s| 表明该区域是读写共享映射；
+  \item 三个进程的逻辑地址和页内偏移相同，且与结构体布局吻合；
+  \item 三个进程的 \verb|present| 均为 1，说明测量时页面均驻留内存；
+  \item 三个进程的原始页表项和 PFN 相同，说明它们指向同一个物理页帧。
+\end{enumerate}
+
+\subsection{直接由程序输出地址的边界}
+
+程序可以直接输出 \verb|&shared->turn| 得到逻辑地址，但用户态程序通常
+不能直接完成完整的物理地址转换。虚拟地址到物理地址的映射由内核维护，
+\verb|/proc/<pid>/pagemap| 在现代 Linux 上又会向非特权用户屏蔽 PFN。
+因此，本实验以sudo配合GDB的Python 扩展读取并校验物理页信息。
+
+\subsection{对 Peterson 算法实现的思考}
+
+Peterson 算法结构简洁、不需要额外的系统调用，但其正确性依赖共享访问的
+可见性和顺序。在 C11 实现中使用顺序一致的原子操作，可以避免编译器把忙等
+循环中的读取移出循环，也避免弱内存序平台出现“双方都以为自己先进入”的
+情况。代价是忙等待会持续占用处理器；当两个进程竞争激烈时，调度器仍要
+在等待者之间切换，无法像阻塞锁那样让出 CPU。因此 Peterson 算法更适合
+参与者固定且临界区很短的场景，或者作为理解软件互斥协议的实验模型。
+
+此外，Peterson 算法只适用于两个参与者，扩展到更多进程会显著增加共享状态
+和正确性证明的复杂度。实际操作系统通常采用原子交换、比较并交换或由内核
+提供的阻塞同步原语。本实验中引入C11标准 \verb|_Atomic| 类型约束的是单个字段的访问，
+只是提供一个原子load/store的软件模拟，而并不会自动形成临界区控制；真正阻止两个进程同时修改
+\verb|data| 与 \verb|checksum| 的，仍是完整的 Peterson 算法。
+
+\section{总结}
+
+教科书上写道，Peterson 算法适用于不开启乱序执行的CPU机器。因此我在本实验之初就想通过实验证明：x86\_64机器上Peterson一定会出现问题，所以专门设计了checksum的值来证明“一定会读到数据有问题的情况”。
+然而，经过一番折腾后（即使是开启了 \verb|relaxed| 之后），发现并没有这种情况发生，所有的checksum都是OK状态。
+
+后来了解到，x86\_64平台上，只能发生Store-Load重排，而这要求$P_0$和$P_1$几乎同时在flag[other]时读到错误的旧值，这个是两个纳秒级别的概率的乘积，所以概率特别小。加之Store Buffer 窗口是纳秒级，而我的 printf + 进程调度 + 代码密度构成了微秒级的天然屏障，故无法复现Peterson出问题的情况。
+
+在这次实验中，我进一步巩固了课程中学习到的内存地址转换的方法，并通过编写代码把程序层面的互斥协议与操作系统层面的地址映射联系起来。
+此外，我知道了验证物理地址不能只比较逻辑地址，而要结合共享映射属性及多个进程的页表信息进行交叉检查。
+而本次实验在x86\_64 Linux环境下进行，与课上演示的Linux 0.11有显著差别，也让我了解到不同时代、架构的逻辑地址\to 物理地址转化有着显著的差别。
+同时，我对Peterson算法和重排也有了更深刻的认识。
